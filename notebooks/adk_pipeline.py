@@ -75,9 +75,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "agents"
 import final_check_agent as fc  # noqa: E402
 import readability_agent as _R  # noqa: E402
 import simplifier as _S  # noqa: E402
+from thinking import thinking_config  # noqa: E402
 
 DEFAULT_MODEL = "gemini-3.5-flash"
-_GEN = types.GenerateContentConfig(temperature=0.0)
+_GEN = types.GenerateContentConfig(temperature=0.0)   # model-default thinking; see _gen()
+
+
+def _gen(agent: str) -> types.GenerateContentConfig:
+    """Temperature 0, plus this agent's thinking level (src/agents/thinking.py)."""
+    return types.GenerateContentConfig(temperature=0.0, thinking_config=thinking_config(agent))
 
 # Retries for the agents ADK calls Gemini for (Extractor, Verifier, Refiner, FinalCheck,
 # FinalRefiner, FinalRecheck). Without this, one 503 "model is busy" stopped the whole
@@ -442,13 +448,13 @@ def build_pipeline(model=DEFAULT_MODEL, max_refine_rounds: int = 2, max_final_ro
 
     def llm(name, instruction, key):
         return LlmAgent(name=name, model=adk_model, instruction=instruction,
-                        output_key=key, generate_content_config=_GEN)
+                        output_key=key, generate_content_config=_gen(name))
 
     return SequentialAgent(
         name="FaithfulMed",
         sub_agents=[
             LlmAgent(name="Extractor", model=adk_model, instruction=_X.adk_instruction,
-                     output_key="atoms", generate_content_config=_GEN,
+                     output_key="atoms", generate_content_config=_gen("Extractor"),
                      after_agent_callback=_X.adk_after_extractor),
             Simplifier(name="Simplifier", models=models, rag_mode=rag_mode,
                        retriever=retriever, llm_fn=simplifier_llm_fn),

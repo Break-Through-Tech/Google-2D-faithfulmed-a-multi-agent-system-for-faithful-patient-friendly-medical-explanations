@@ -204,6 +204,7 @@ def make_generate_fn(client, models=DEFAULT_MODELS, temperature: float = 0.0,
     """
     import time
     from google.genai import types
+    from thinking import thinking_config
 
     def generate_fn(prompt: str) -> dict:
         last = None
@@ -213,7 +214,8 @@ def make_generate_fn(client, models=DEFAULT_MODELS, temperature: float = 0.0,
                 try:
                     resp = client.models.generate_content(
                         model=model, contents=prompt,
-                        config=types.GenerateContentConfig(temperature=temperature))
+                        config=types.GenerateContentConfig(
+                            temperature=temperature, thinking_config=thinking_config("readability")))
                     return {"text": (resp.text or "").strip(), "error": None,
                             "model_used": model}
                 except Exception as e:

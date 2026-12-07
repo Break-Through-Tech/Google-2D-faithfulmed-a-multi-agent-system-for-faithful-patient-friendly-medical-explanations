@@ -446,6 +446,9 @@ def _make_gemini_llm_fn(models=DEFAULT_MODELS, temperature: float | None = None,
             cfg["response_schema"] = SimplifierSchema
         if temperature is not None:
             cfg["temperature"] = temperature
+        from thinking import thinking_config
+        if thinking_config("simplifier") is not None:
+            cfg["thinking_config"] = thinking_config("simplifier")
 
         llm_fn.model_used = None
         errors, out_of_quota = [], []
