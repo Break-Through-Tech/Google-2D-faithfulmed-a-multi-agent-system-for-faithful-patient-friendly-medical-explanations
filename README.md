@@ -55,9 +55,9 @@ Or open `notebooks/adk_pipeline.py` / use `adk web` with `root_agent` exported t
 **Standalone agents & retrieval (`src/`):** see [`src/README.md`](src/README.md).
 
 ```bash
-python src/demo_verifier.py
-python src/demo_refiner.py
-python src/test_pipeline_offline.py   # full chain, no API key
+python src/demo/demo_verifier.py
+python src/demo/demo_refiner.py
+python src/tests/test_pipeline_offline.py   # full chain, no API key
 ```
 
 **Useful notebooks:** `notebooks/baseline_single_gemini.ipynb` (single-LLM baseline),
@@ -132,7 +132,7 @@ Target success criteria from the challenge brief:
 - ≥15% absolute faithfulness gain vs. single-agent baseline
 - Verifier–human agreement ≥80% (κ ≥ 0.6)
 
-Offline wiring (no API key): `python src/test_pipeline_offline.py`.
+Offline wiring (no API key): `python src/tests/test_pipeline_offline.py`.
 
 ---
 
