@@ -47,14 +47,33 @@ Target: Flesch-Kincaid grade {target} or below. Current grade: {current}.
 How to make it simpler:
 - Shorter sentences. Split any sentence longer than about 15 words.
 - Everyday words instead of medical words, where an everyday word exists.
-- Active voice. "Your doctor will check" not "it will be checked".
+- Active voice where the TEXT already says who does it. "The test shows" not "it is shown by
+  the test". If the TEXT does not say who does something, leave it unsaid.
 
 What you must NOT change:
 - Every number stays exactly as written: doses, percentages, dates, how many times a day.
 - Every "not", "do not", "avoid", "stop" stays. Never flip a negative to a positive.
 - Every medical fact stays. Do not drop anything to make the text shorter.
 - Do not add any fact that is not already in the TEXT.
-- If a medical term has no everyday equivalent, keep the term. Do not guess at a synonym.
+- Never add who does something. If the TEXT says "drugs were suggested", do not write
+  "your doctor may suggest drugs".
+- Keep who the TEXT is about. A fact about "people with X" stays about them; never turn
+  it into "you have X". Only say "you" where the TEXT already does.
+- Keep how certain each statement is: "can" stays "can", "may" stays "may", "were
+  suggested" stays "were suggested". Never make a statement stronger or weaker.
+- Keep statements as statements. Do not turn a fact ("losing weight can prevent it")
+  into an instruction ("lose weight").
+- Keep "and" and "or" as they are: "in one eye and a family history" must not become
+  "in one eye or a family history".
+- Swap a word only for one that means exactly the same thing. If there is none, keep the
+  word. "development" is not "growth", "maturation" is not "aging", and "specific
+  molecules" is not "molecules". If a medical term has no everyday equivalent, keep it.
+- When you split a sentence, each new sentence keeps what it is about: "Symptoms of
+  pneumothorax include chest tightness and fatigue" becomes "Chest tightness is a symptom
+  of pneumothorax. Fatigue is too", never "Chest tightness is a symptom."
+- Never split a statement about several things together. "The most common forms are
+  cutaneous and visceral leishmaniasis" stays one sentence: "The most common form is
+  cutaneous leishmaniasis" is wrong.
 
 Return only the rewritten text. No preamble, no notes.
 
@@ -204,6 +223,7 @@ def make_generate_fn(client, models=DEFAULT_MODELS, temperature: float = 0.0,
     """
     import time
     from google.genai import types
+    from thinking import thinking_config
 
     def generate_fn(prompt: str) -> dict:
         last = None
@@ -213,7 +233,8 @@ def make_generate_fn(client, models=DEFAULT_MODELS, temperature: float = 0.0,
                 try:
                     resp = client.models.generate_content(
                         model=model, contents=prompt,
-                        config=types.GenerateContentConfig(temperature=temperature))
+                        config=types.GenerateContentConfig(
+                            temperature=temperature, thinking_config=thinking_config("readability")))
                     return {"text": (resp.text or "").strip(), "error": None,
                             "model_used": model}
                 except Exception as e:

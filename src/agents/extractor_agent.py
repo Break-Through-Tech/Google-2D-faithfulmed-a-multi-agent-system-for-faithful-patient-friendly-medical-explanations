@@ -132,6 +132,12 @@ Never round or convert.
 usually a medication).
 - Skip redaction placeholders such as XXXX. They are not values.
 - Skip citation markers and reference numbers.
+- Each fact must make sense on its own. When the SOURCE lists items after a lead-in \
+that says what they are ("The symptoms of pneumothorax include: chest tightness, \
+fatigue"), write each item as a full fact that names what it belongs to ("Chest \
+tightness is a symptom of pneumothorax"), never just "Chest tightness".
+- A statement about several things together stays one fact: "The most common forms are \
+cutaneous and visceral leishmaniasis" is one item, not two.
 - Do not add any fact that is not in the SOURCE. Do not interpret or explain.
 - Return only the JSON list, no other text.
 
