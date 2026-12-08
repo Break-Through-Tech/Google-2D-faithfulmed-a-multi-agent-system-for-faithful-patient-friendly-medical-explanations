@@ -32,6 +32,8 @@ if str(REPO / "src" / "agents") not in sys.path:
 from thinking import thinking_config  # noqa: E402   one thinking setting for every call
 GOLD = REPO / "data" / "medaesqa" / "medaesqa_v1.json"
 EXPECTED_SHA = "a062742c1678b4379121ad030a06bda574afd376f331df41575938dd9849c383"
+DEV = REPO / "data" / "dev" / "dev_set.json"
+DEV_SHA = "44c11580159ce0b37eb70e12986f1c395870be93dcc0c49622205c72d9684df5"
 MIN_WORDS = 20   # the notebook skips expert answers shorter than this
 
 PROMPT = """You are helping a patient understand medical information.
@@ -63,16 +65,29 @@ def strip_citations(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def load_examples(path: Path = GOLD, verify: bool = True) -> list[dict]:
-    """The frozen MedAESQA examples, in file order. Refuses to run if the file changed."""
-    path = Path(path)
-    if not path.exists():
-        raise FileNotFoundError(
-            f"{path} not found. Download medaesqa_v1.json from https://osf.io/ydbzq "
-            "into data/medaesqa/ (see data/README.md).")
+def load_examples(dataset: str = "test", verify: bool = True) -> list[dict]:
+    """The frozen examples, in file order. Refuses to run if the file changed.
+
+    dataset="test": the 40 MedAESQA examples. Report numbers come from these only.
+    dataset="dev":  30 MedQuAD answers for tuning prompts (src/eval/make_dev_set.py).
+    """
+    if dataset == "dev":
+        path, expected = DEV, DEV_SHA
+        if not path.exists():
+            raise FileNotFoundError(f"{path} not found. Build it: python src/eval/make_dev_set.py")
+    elif dataset == "test":
+        path, expected = GOLD, EXPECTED_SHA
+        if not path.exists():
+            raise FileNotFoundError(
+                f"{path} not found. Download medaesqa_v1.json from https://osf.io/ydbzq "
+                "into data/medaesqa/ (see data/README.md).")
+    else:
+        raise ValueError(f"dataset={dataset!r}: use 'test' or 'dev'")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    if verify and digest != EXPECTED_SHA:
-        raise ValueError(f"Gold set changed.\n  expected {EXPECTED_SHA}\n  got      {digest}")
+    if verify and digest != expected:
+        raise ValueError(f"{dataset} set changed.\n  expected {expected}\n  got      {digest}")
+    if dataset == "dev":
+        return json.loads(path.read_text())["examples"]
     raw = json.loads(path.read_text())
     items = raw if isinstance(raw, list) else list(raw.values())
     examples = []
@@ -85,6 +100,7 @@ def load_examples(path: Path = GOLD, verify: bool = True) -> list[dict]:
             "question": it["question"],
             "source": source,
             "specialty": (it.get("question_frame") or {}).get("Specialty"),
+            "focus": (it.get("question_frame") or {}).get("Focus") or "",
         })
     return examples
 
@@ -119,6 +135,7 @@ def make_generate_fn(model: str, temperature: float = 0.0) -> Callable[[str], di
                                       messages=[{"role": "user", "content": prompt}])
             u = getattr(resp, "usage", None)
             return {"text": resp.choices[0].message.content or "",
+                    "model": getattr(resp, "model", None) or model,
                     "usage": {"input": getattr(u, "prompt_tokens", 0) or 0,
                               "output": getattr(u, "completion_tokens", 0) or 0,
                               "thinking": 0}}
@@ -133,7 +150,8 @@ def make_generate_fn(model: str, temperature: float = 0.0) -> Callable[[str], di
             model=model, contents=prompt,
             config=types.GenerateContentConfig(temperature=temperature,
                                                thinking_config=thinking_config("baseline")))
-        return {"text": resp.text or "", "usage": _usage_dict(resp.usage_metadata)}
+        return {"text": resp.text or "", "usage": _usage_dict(resp.usage_metadata),
+                "model": getattr(resp, "model_version", None) or model}
     return generate
 
 
@@ -153,7 +171,8 @@ def run_baseline(source: str, model: str = "gemini-3.5-flash",
             out = generate_fn(prompt)
             return {"output": (out.get("text") or "").strip(),
                     "latency_s": round(time.time() - t0, 2), "error": None,
-                    "attempts": attempt, "usage": out.get("usage") or {}, "calls": attempt}
+                    "attempts": attempt, "usage": out.get("usage") or {}, "calls": attempt,
+                    "model": out.get("model")}
         except Exception as e:  # noqa: BLE001
             msg = str(e)
             transient = any(k in msg.lower() for k in

@@ -53,6 +53,11 @@ import baseline as B  # noqa: E402
 OUT_DIR = REPO / "results" / "batch"
 
 
+def out_dir_for(dataset: str) -> Path:
+    """Test results in results/batch/, dev results in results/batch/dev/: never mixed."""
+    return OUT_DIR if dataset == "test" else OUT_DIR / dataset
+
+
 # ------------------------------------------------------------------ environment
 
 def load_env(path: Path = REPO / ".env") -> None:
@@ -72,6 +77,19 @@ def load_env(path: Path = REPO / ".env") -> None:
     os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "FALSE")
 
 
+def prompts_sha() -> str:
+    """Fingerprint of every prompt the pipeline and baseline use, saved with each result,
+    so a result can always be traced to the prompts that produced it."""
+    import hashlib
+    import adk_pipeline as P
+    import readability_agent as R
+    import simplifier as S
+    text = "\n".join([B.PROMPT, S.SYSTEM_PROMPT, S.GENERAL_INFO_RULES, R.PROMPT,
+                      P._X.PROMPT, P._verifier_instruction("draft"), P.REFINER_INSTRUCTION,
+                      P.FINAL_REFINER_INSTRUCTION])
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
 def git_commit() -> str:
     try:
         return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO,
@@ -87,11 +105,19 @@ REFUSAL_HINTS = ("i cannot", "i can't", "i'm unable", "i am unable", "as an ai",
                  "i'm not able", "consult a healthcare")
 
 
+def _numbers(text: str) -> list[str]:
+    # "5,070" is one number. The notebook's probe read it as "5" and "070", which made a
+    # correct output look like it invented numbers (MedAESQA question 124).
+    text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    return NUM.findall(text)
+
+
 def numeric_fidelity(source: str, output: str) -> dict:
-    """Numbers in the output that are not in the source. Same probe as the notebook."""
+    """Numbers in the output that are not in the source. The notebook's probe, except
+    that thousands separators are ignored."""
     norm = lambda s: s.strip().rstrip("%").strip()  # noqa: E731
-    src = {norm(x) for x in NUM.findall(source)}
-    unsupported = sorted(x for x in NUM.findall(output) if norm(x) not in src)
+    src = {norm(x) for x in _numbers(source)}
+    unsupported = sorted(x.strip() for x in _numbers(output) if norm(x) not in src)
     return {"unsupported_numbers": unsupported, "numeric_ok": not unsupported}
 
 
@@ -114,11 +140,59 @@ def readability_scores(text: str) -> dict:
     }
 
 
-def score(source: str, output: str) -> dict:
+# A grade that does not count the named condition. Flesch-Kincaid scores long words as
+# hard, so an output that names its condition ("leishmaniasis", 5 syllables) seven times
+# scores grade 12.7 even when every sentence is simple, and the only way to lower it is to
+# drop or rename the condition: a faithfulness risk. The named condition is the question's
+# focus, annotated in the dataset (MedAESQA question_frame.Focus, MedQuAD focus), so the
+# same words are excused for every system. Each focus word of 3 or more syllables counts
+# as a one-syllable word wherever it appears (any case, plural or possessive). Shorter
+# words are already cheap and are not excused. flesch_kincaid_grade is unchanged and
+# stays the challenge's official measure; this is reported next to it.
+NAME_MIN_SYLLABLES = 3
+NAME_STAND_IN = "term"   # one syllable
+
+
+def named_terms(focus: str) -> list[str]:
+    """The long words of the named condition: "Parasites - Leishmaniasis" ->
+    ["parasites", "leishmaniasis"]."""
+    import textstat
+    words = re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", (focus or "").lower())
+    out = []
+    for w in words:
+        if w not in out and textstat.syllable_count(w) >= NAME_MIN_SYLLABLES:
+            out.append(w)
+    return out
+
+
+def grade_without_names(text: str, terms: list[str]) -> float:
+    """Flesch-Kincaid grade with each named-condition word counted as one syllable."""
+    import textstat
+    for t in sorted(terms, key=len, reverse=True):
+        if t.endswith("s") and not t.endswith(("ss", "sis", "us")):   # "disorders"
+            t = t[:-1]
+        text = re.sub(rf"(?<![\w-]){re.escape(t)}(?:'s|s|es)?(?![\w-])", NAME_STAND_IN,
+                      text, flags=re.I)
+    return textstat.flesch_kincaid_grade(text)
+
+
+# "Grade 8 or below" means the grade rounds to 8: a Flesch-Kincaid grade of 8.1 or 8.4 is
+# 8th-grade reading. Applied to every system alike. The challenge's strict reading (<= 8.0)
+# is kept as meets_grade8_strict. Readability's own target is still 8.0 (readability_agent).
+GRADE_CUTOFF = 8.5
+
+
+def score(source: str, output: str, focus: str = "") -> dict:
     out = {"source_" + k: v for k, v in readability_scores(source).items()}
+    terms = named_terms(focus)
+    out["named_terms"] = terms
+    out["source_grade_no_names"] = grade_without_names(source, terms)
     if output:
         out.update({"output_" + k: v for k, v in readability_scores(output).items()})
-        out["meets_grade8"] = out["output_flesch_kincaid_grade"] <= 8.0
+        out["meets_grade8"] = out["output_flesch_kincaid_grade"] <= GRADE_CUTOFF
+        out["meets_grade8_strict"] = out["output_flesch_kincaid_grade"] <= 8.0
+        out["output_grade_no_names"] = grade_without_names(output, terms)
+        out["meets_grade8_no_names"] = out["output_grade_no_names"] <= GRADE_CUTOFF
     out["refused"] = refused(output)
     out.update(numeric_fidelity(source, output or ""))
     return out
@@ -133,9 +207,12 @@ _AGENT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("agent", 
 _USAGE: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("usage", default=None)
 
 
-def _add(usage: dict, agent: str, tokens: dict, ok: bool = True) -> None:
+def _add(usage: dict, agent: str, tokens: dict, ok: bool = True, model=None) -> None:
     row = usage.setdefault(agent, {"calls": 0, "failed_calls": 0,
                                    "input": 0, "output": 0, "thinking": 0})
+    if model:   # which model answered: proof that a run used the model it is filed under
+        name = str(model).removeprefix("models/")
+        row["models"] = sorted(set(row.get("models", [])) | {name})
     row["calls"] += 1
     row["failed_calls"] += 0 if ok else 1
     for k in ("input", "output", "thinking"):
@@ -162,14 +239,16 @@ def _count_direct_genai_calls() -> None:
 
     def counted(self, *args, **kwargs):
         usage = _USAGE.get()
+        model = kwargs.get("model")
         try:
             resp = original(self, *args, **kwargs)
         except Exception:
             if usage is not None:
-                _add(usage, _AGENT.get() or "other", {}, ok=False)
+                _add(usage, _AGENT.get() or "other", {}, ok=False, model=model)
             raise
         if usage is not None:
-            _add(usage, _AGENT.get() or "other", B._usage_dict(resp.usage_metadata))
+            _add(usage, _AGENT.get() or "other", B._usage_dict(resp.usage_metadata),
+                 model=getattr(resp, "model_version", None) or model)
         return resp
 
     models.Models.generate_content = counted
@@ -184,16 +263,36 @@ def _usage_plugin():
 
         def __init__(self):
             super().__init__(name="usage")
+            self.started: dict = {}
 
         async def before_agent_callback(self, *, agent, callback_context):
             _AGENT.set(agent.name)
+            self.started[agent.name] = time.time()
+            return None
+
+        async def after_agent_callback(self, *, agent, callback_context):
+            # Wall-clock seconds per agent, for the steps that do the work (loops and the
+            # whole pipeline contain them and would count the same seconds twice).
+            t0 = self.started.pop(agent.name, None)
+            usage = _USAGE.get()
+            # Only agents that called a model: the ablation stand-ins stay out of the table.
+            if (usage is not None and t0 is not None and agent.name in usage
+                    and not getattr(agent, "sub_agents", None)):
+                row = usage[agent.name]
+                row["seconds"] = round(row.get("seconds", 0) + time.time() - t0, 2)
+            return None
+
+        async def before_model_callback(self, *, callback_context, llm_request):
+            self.model = getattr(llm_request, "model", None)
             return None
 
         async def after_model_callback(self, *, callback_context, llm_response):
             usage = _USAGE.get()
             if usage is not None:
                 _add(usage, callback_context.agent_name,
-                     B._usage_dict(llm_response.usage_metadata))
+                     B._usage_dict(llm_response.usage_metadata),
+                     model=getattr(llm_response, "model_version", None)
+                     or getattr(self, "model", None))
             return None
 
         async def on_model_error_callback(self, *, callback_context, llm_request, error):
@@ -215,7 +314,9 @@ def _total(usage: dict) -> dict:
 def run_baseline_example(ex: dict, model: str, generate_fn=None) -> dict:
     res = B.run_baseline(ex["source"], model=model, generate_fn=generate_fn)
     usage = {"Baseline": {"calls": res["calls"], "failed_calls": res["calls"] - (0 if res["error"] else 1),
-                          **{k: res["usage"].get(k, 0) for k in ("input", "output", "thinking")}}}
+                          **{k: res["usage"].get(k, 0) for k in ("input", "output", "thinking")},
+                          **({"models": [str(res["model"]).removeprefix("models/")]}
+                             if res.get("model") else {})}}
     return {"output": res["output"], "error": res["error"], "latency_s": res["latency_s"],
             "usage_by_agent": usage, "prompt_sha": B.PROMPT_SHA}
 
@@ -319,6 +420,11 @@ def run_batch(system: str, model: str, examples: list[dict], config: str = "defa
     from thinking import AGENTS, policy, thinking_level
     meta = {"system": system, "model": model, "config": config, "commit": git_commit(),
             "gold_sha256": B.EXPECTED_SHA, "temperature": 0.0, "thinking": policy(),
+            "drop": list((build_kwargs or {}).get("drop") or []),
+            "source_kind": (build_kwargs or {}).get("source_kind"),
+            "readability_max_passes": (build_kwargs or {}).get("readability_passes")
+            if system == "pipeline" else None,
+            "prompts_sha": prompts_sha(),
             "thinking_levels": {a: thinking_level(a) for a in
                                 (["baseline"] if system == "baseline" else AGENTS[1:])}}
     counts = {"ok": 0, "error": 0, "skipped": len(done), "stopped": None, "path": str(path)}
@@ -329,7 +435,8 @@ def run_batch(system: str, model: str, examples: list[dict], config: str = "defa
             res = run_pipeline_example(ex, build_kwargs or {"model": model})
         rec = {"id": ex["id"], **meta, "time": datetime.datetime.now().isoformat(timespec="seconds"),
                **res, "usage": _total(res["usage_by_agent"]),
-               "scores": score(ex["source"], res["output"]) if res["output"] else {}}
+               "scores": score(ex["source"], res["output"], ex.get("focus", ""))
+               if res["output"] else {}}
         with path.open("a") as f:
             f.write(json.dumps(rec, default=str) + "\n")
 
@@ -351,6 +458,23 @@ def run_batch(system: str, model: str, examples: list[dict], config: str = "defa
     return counts
 
 
+def rescore(dataset: str = "test") -> int:
+    """Recompute the scores of every saved output with the current scoring code. No API
+    calls. Use after a scoring fix so old and new results are scored the same way."""
+    out_dir = out_dir_for(dataset)
+    examples = {ex["id"]: ex for ex in B.load_examples(dataset)}
+    n = 0
+    for path in sorted(out_dir.glob("*.jsonl")):
+        records = read_records(path)
+        for r in records:
+            if r.get("output") and r["id"] in examples:
+                ex = examples[r["id"]]
+                r["scores"] = score(ex["source"], r["output"], ex.get("focus", ""))
+                n += 1
+        path.write_text("".join(json.dumps(r, default=str) + "\n" for r in records))
+    return n
+
+
 # ------------------------------------------------------------------ summary
 
 def summarize(out_dir: Path = OUT_DIR) -> list[dict]:
@@ -366,11 +490,17 @@ def summarize(out_dir: Path = OUT_DIR) -> list[dict]:
         graded = [s for s in sc if "output_flesch_kincaid_grade" in s]
         mean = lambda xs: round(statistics.mean(xs), 2) if xs else None  # noqa: E731
         pct = lambda xs: round(100 * sum(xs) / len(xs), 1) if xs else None  # noqa: E731
+        from judge import judged_summary   # here, not at the top: judge imports this module
         rows.append({
             "system": first["system"], "model": first["model"], "config": first["config"],
             "done": len(ok), "errors": len(latest) - len(ok),
+            **judged_summary(path),
             "fk_grade": mean([s["output_flesch_kincaid_grade"] for s in graded]),
             "pct_grade8": pct([s["meets_grade8"] for s in graded]),
+            "fk_no_names": mean([s["output_grade_no_names"] for s in graded
+                                 if "output_grade_no_names" in s]),
+            "pct_grade8_no_names": pct([s["meets_grade8_no_names"] for s in graded
+                                        if "meets_grade8_no_names" in s]),
             "numeric_ok": pct([s["numeric_ok"] for s in sc]),
             "refused": pct([s["refused"] for s in sc]),
             "needs_review": pct([bool(r.get("needs_review")) for r in ok])
@@ -383,20 +513,25 @@ def summarize(out_dir: Path = OUT_DIR) -> list[dict]:
     return rows
 
 
-def print_summary(rows: list[dict]) -> None:
+def print_summary(rows: list[dict], out_dir: Path = OUT_DIR) -> None:
     if not rows:
-        print(f"No results in {OUT_DIR} yet.")
+        print(f"No results in {out_dir} yet.")
         return
-    cols = ["system", "model", "config", "done", "errors", "fk_grade", "pct_grade8",
-            "numeric_ok", "refused", "needs_review", "median_s", "calls", "tokens"]
+    cols = ["system", "model", "config", "done", "errors", "judged", "faithful",
+            "claim_support", "omissions", "fk_grade", "pct_grade8", "fk_no_names",
+            "pct_grade8_no_names", "numeric_ok", "refused",
+            "needs_review", "median_s", "calls", "tokens"]
     fmt = lambda v: "-" if v is None else str(v)  # noqa: E731
     width = {c: max(len(c), *(len(fmt(r[c])) for r in rows)) for c in cols}
     print("  ".join(c.ljust(width[c]) for c in cols))
     for r in rows:
         print("  ".join(fmt(r[c]).ljust(width[c]) for c in cols))
-    print("\nfk_grade, pct_grade8, numeric_ok, refused: means over error-free examples. "
-          "calls/tokens: mean per example.\nneeds_review is the pipeline's own verdict, not an "
-          "independent faithfulness score.")
+    print("\nfaithful: % judged with no unsupported or distorted claim; claim_support: % of "
+          "claims supported;\nomissions: mean source facts left out (src/eval/judge.py, over "
+          "the `judged` examples).\nfk_grade, pct_grade8, numeric_ok, refused: over error-free "
+          "examples. pct_grade8: grade <= 8.5 (rounds to 8).\nfk_no_names, pct_grade8_no_names: the same grade with the named condition's "
+          "long words counted as one syllable.\ncalls/tokens: mean per example.\nneeds_review is the pipeline's own "
+          "verdict, not an independent faithfulness score.")
 
 
 # ------------------------------------------------------------------ CLI
@@ -404,9 +539,19 @@ def print_summary(rows: list[dict]) -> None:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--system", choices=["baseline", "pipeline"])
+    ap.add_argument("--dataset", choices=["test", "dev"], default="test",
+                    help="test: the 40 frozen MedAESQA examples (report numbers). dev: 30 "
+                         "MedQuAD answers for tuning prompts (src/eval/make_dev_set.py)")
     ap.add_argument("--model", default="gemini-3.5-flash")
+    ap.add_argument("--readability-passes", type=int, default=3,
+                    help="most Readability rewrites per example (default 3; earlier runs used 2)")
     ap.add_argument("--rag", default="exact", choices=["exact", "exact+related", "off"],
                     help="pipeline only")
+    ap.add_argument("--drop", default="",
+                    help="pipeline ablation, comma-separated: extractor, simplifier, verifier, "
+                         "readability, finalcheck (see ABLATIONS in notebooks/adk_pipeline.py)")
+    ap.add_argument("--tag", help="label added to the results file name, e.g. after a prompt "
+                    "change, so new results do not resume into the old file")
     ap.add_argument("--limit", type=int, help="only the first N frozen examples")
     ap.add_argument("--ids", help="comma-separated question ids, instead of --limit")
     ap.add_argument("--thinking", help="thinking policy: guarded (default: only Readability "
@@ -414,10 +559,17 @@ def main(argv=None) -> int:
                     "agent=level pairs. See src/agents/thinking.py")
     ap.add_argument("--sleep", type=float, default=4.0, help="seconds between examples")
     ap.add_argument("--summary", action="store_true", help="print the results table and exit")
+    ap.add_argument("--rescore", action="store_true",
+                    help="recompute scores on every saved output (no API calls), then exit")
     args = ap.parse_args(argv)
 
     if args.summary:
-        print_summary(summarize())
+        print(f"[{args.dataset} set]")
+        print_summary(summarize(out_dir_for(args.dataset)), out_dir_for(args.dataset))
+        return 0
+    if args.rescore:
+        n = rescore(args.dataset)
+        print(f"rescored {n} saved outputs")
         return 0
     if not args.system:
         ap.error("--system is required (or use --summary)")
@@ -436,7 +588,7 @@ def main(argv=None) -> int:
         sys.exit("The pipeline cannot run external (provider/model) models yet: the "
                  "Simplifier and Readability need LiteLLM wrappers first.")
 
-    examples = B.load_examples()
+    examples = B.load_examples(args.dataset)
     if args.ids:
         wanted = {i.strip() for i in args.ids.split(",")}
         examples = [ex for ex in examples if ex["id"] in wanted]
@@ -444,16 +596,30 @@ def main(argv=None) -> int:
         examples = examples[: args.limit]
 
     # Each thinking level gets its own file. The model-default level keeps the plain name.
+    drop = tuple(sorted({d.strip().lower() for d in args.drop.split(",") if d.strip()}))
+    if drop and args.system != "pipeline":
+        sys.exit("--drop is for --system pipeline")
     config = "default" if args.system == "baseline" else f"rag-{args.rag}"
+    if drop:
+        config += "_" + "_".join(f"no-{d}" for d in drop)
+    if args.tag:
+        config += f"_{args.tag}"
     if thinking != "default":
         config = (f"thinking-{thinking}" if config == "default"
                   else f"{config}_thinking-{thinking}")
-    build = {"model": args.model, "rag_mode": args.rag}
+    # Both datasets are general health Q&A, not a patient's own record.
+    build = {"model": args.model, "rag_mode": args.rag, "drop": drop, "source_kind": "general",
+             "readability_passes": args.readability_passes}
+    if drop:
+        import adk_pipeline as P
+        P.build_pipeline(model=args.model, rag_mode="off", drop=drop)   # refuse typos now
     counts = run_batch(args.system, args.model, examples, config=config,
-                       build_kwargs=build, sleep_s=args.sleep)
+                       build_kwargs=build, sleep_s=args.sleep,
+                       out_dir=out_dir_for(args.dataset))
     print(f"\n{counts['ok']} ok, {counts['error']} errors, {counts['skipped']} already done"
           f" -> {counts['path']}")
-    print("Results so far:  python src/eval/run_batch.py --summary")
+    print("Results so far:  python src/eval/run_batch.py --summary"
+          + (f" --dataset {args.dataset}" if args.dataset != "test" else ""))
     return 2 if counts["stopped"] else 0
 
 

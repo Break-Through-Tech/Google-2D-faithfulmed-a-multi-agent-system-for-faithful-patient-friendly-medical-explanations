@@ -79,7 +79,8 @@ DEFAULT_MODEL = DEFAULT_MODELS[0]          # kept for callers that import the ol
 REQUEST_TIMEOUT_S = float(os.environ.get("FAITHFULMED_TIMEOUT", "60"))
 MAX_OUTPUT_TOKENS = 16384
 RETRIES_PER_MODEL = 2   # low on purpose: the chain, not the retry count, handles a bad model
-TARGET_GRADE = 8
+TARGET_GRADE = 6   # what the prompt asks for. The pass mark stays grade 8 (readability_agent):
+                   # outputs land around the grade they are asked for, so aim below it.
 RAG_MODES = ("off", "exact", "exact+related")
 MAX_TERMS = 20          # glossary entries handed to the model per document
 DEFINITION_CHARS = 700  # how much of each glossary summary the model sees
@@ -109,11 +110,15 @@ results, and instructions.
 convert, or change a number. Keep the original medical term in the sentence and put its everyday \
 meaning next to it.
 4. Keep the meaning. If an atom is negated, say it is NOT present ("You do not have...", "There was no..."). \
-If an atom is uncertain, hedge ONCE ("may" or "might", never both "might" and "possible"). If an atom's \
+If an atom is uncertain, hedge ONCE ("may" or "might", never both "might" and "possible"). Otherwise keep \
+the atom's own certainty word exactly: "can" stays "can", "is" stays "is", "were suggested" stays "were \
+suggested"; never weaken it to "may" or strengthen it to "will". If an atom's \
 subject is family, say it is about a family member, not you ("Your mother had...").
 5. Explain hard terms. Assume the reader has no medical training. Every diagnosis, test name, lab name, \
-or abbreviation that an 8th grader would not know must be explained in the same sentence, in a few \
-everyday words, for example "type 2 diabetes (a condition where blood sugar stays too high)". An \
+or abbreviation that an 8th grader would not know must be explained in a separate short sentence \
+straight after the one that uses it, for example "You have type 2 diabetes. This means your blood sugar \
+stays too high." Explanations inside a sentence make it long and hard to read. The explaining sentence \
+cites the same atom_ids (and the glossary topic_id it used). An \
 explanation may say ONLY what the term means in general. It must not add a cause, symptom, treatment, \
 statistic, number, or any claim about this patient that is not in the atom. If a glossary entry matches \
 the term, use its wording, shortened. If there is no entry, give a general meaning only if you are sure \
@@ -141,8 +146,45 @@ Sentences:
   "You do not have a fever."                                        atom_ids [a1]
   "Your doctor thinks you may have pneumonia, an infection in the lungs."   atom_ids [a2]
   "You should start taking amoxicillin, 500 mg, three times a day."  atom_ids [a3]
-  "Your troponin I, a blood test that checks for heart muscle damage, was 0.02 ng/mL. A normal result is below 0.04."   atom_ids [a4]
+  "Your troponin I was 0.02 ng/mL."                                  atom_ids [a4]
+  "Troponin I is a blood test that checks for heart muscle damage."  atom_ids [a4]
+  "A normal result is below 0.04."                                   atom_ids [a4]
 """
+
+# Fix 1: MedAESQA and MedQuAD are general health information, not the reader's own record.
+# The rules above were written for clinical notes ("you have..."), and on general text they
+# turned facts into a diagnosis of the reader ("You have PURA syndrome."). For general
+# sources this block is added and overrides them.
+GENERAL_INFO_RULES = """
+
+SOURCE TYPE: GENERAL HEALTH INFORMATION. These atoms come from general health information \
+(an answer to a health question), NOT from the reader's own medical record. This overrides \
+rules 6, 7 and 11 and the example above:
+- Never write as if the reader has a condition, symptom, test result, risk or treatment. Never \
+write "You have...", "You may have...", "Your doctor...", "Your test...". The source gives no one a \
+diagnosis.
+- Keep the atom's own subject: "People with PURA syndrome...", "A child with retinoblastoma...", \
+"Infants with this condition...". A fact about a group stays about that group.
+- Every sentence keeps what its atom is about. "Chest tightness is a symptom of pneumothorax" \
+never becomes "Chest tightness is a symptom". A statement about several things together \
+("The most common forms are A and B") stays one sentence.
+- Use "you" only for advice the atoms give to anyone ("You can lower your risk by not smoking.").
+- Do not add a person who does something ("your doctor may suggest") unless an atom names them.
+- Explain a term ONLY with a GLOSSARY entry, and cite its topic_id. If no GLOSSARY entry \
+matches, do not explain the term at all and never write a meaning from your own knowledge \
+("A mutation is a change in a gene", "Lesions are areas of abnormal tissue"): keep the term as \
+written. This overrides the explanations asked for in rules 3, 5 and 10 and the example above.
+- Swap a word for an everyday word only if it means exactly the same thing. If not, keep the word: \
+"development" is not "growth", "maturation" is not "aging", "specific molecules" is not "molecules".
+
+Example (general)
+ATOMS: a1 (diagnosis) "PURA syndrome causes low muscle tone"; a2 (other) "Seizures occur in about \
+half of affected people".
+Sentences:
+  "PURA syndrome causes low muscle tone."                           atom_ids [a1]
+  "About half of the people who have it get seizures."              atom_ids [a2]
+"""
+SOURCE_KINDS = ("record", "general")
 
 try:
     from pydantic import BaseModel
@@ -383,15 +425,23 @@ def format_glossary(glossary: list[dict]) -> str:
 
 # ----------------------------------------------------------------------------- prompt assembly
 def prepare(atoms, *, retriever=None, rag_mode: str = "exact", grade: int = TARGET_GRADE,
-            max_terms: int = MAX_TERMS):
-    """Everything up to (not including) the LLM call. Handy for debugging the RAG step."""
+            max_terms: int = MAX_TERMS, source_kind: str = "record"):
+    """Everything up to (not including) the LLM call. Handy for debugging the RAG step.
+
+    source_kind: "record" (a patient's own notes: written to "you") or "general" (general
+    health information, e.g. MedAESQA / MedQuAD answers: never written as the reader's own).
+    """
     if rag_mode not in RAG_MODES:
         raise ValueError(f"rag_mode must be one of {RAG_MODES}")
+    if source_kind not in SOURCE_KINDS:
+        raise ValueError(f"source_kind must be one of {SOURCE_KINDS}")
     atoms = load_atoms(atoms)
     glossary = []
     if atoms and rag_mode != "off":
         glossary = gather_definitions(atoms, retriever or _default_retriever(), rag_mode, max_terms)
     system = SYSTEM_PROMPT.replace("{grade}", str(grade))
+    if source_kind == "general":
+        system += GENERAL_INFO_RULES
     llm_atoms = [{k: a[k] for k in ("id", "type", "text", "assertion", "subject")} for a in atoms]
     user = (f"ATOMS:\n{json.dumps(llm_atoms, ensure_ascii=False, indent=1)}\n\n"
             f"GLOSSARY:\n{format_glossary(glossary)}\n\nWrite the patient explanation.")
@@ -603,7 +653,8 @@ def _fk_grade(text: str):
 # ----------------------------------------------------------------------------- public API
 def simplify(atoms, *, retriever=None, rag_mode: str = "exact", model=None,
              temperature: float | None = None, llm_fn=None, grade: int = TARGET_GRADE,
-             max_terms: int = MAX_TERMS, timeout_s: float = REQUEST_TIMEOUT_S) -> dict:
+             max_terms: int = MAX_TERMS, timeout_s: float = REQUEST_TIMEOUT_S,
+             source_kind: str = "record") -> dict:
     """Rewrite atoms as a patient-friendly explanation with traceability and checks.
 
     model: one model name, or a sequence of them tried in order. Defaults to
@@ -617,7 +668,8 @@ def simplify(atoms, *, retriever=None, rag_mode: str = "exact", model=None,
     """
     models = (model,) if isinstance(model, str) else (tuple(model) if model else DEFAULT_MODELS)
     atoms, glossary, system, user = prepare(atoms, retriever=retriever, rag_mode=rag_mode,
-                                            grade=grade, max_terms=max_terms)
+                                            grade=grade, max_terms=max_terms,
+                                            source_kind=source_kind)
     if not atoms:
         parsed = {"sentences": [], "checks": {"uncovered_atoms": [], "missing_numbers": {},
                                               "flagged_sentences": [], "clean": True}}

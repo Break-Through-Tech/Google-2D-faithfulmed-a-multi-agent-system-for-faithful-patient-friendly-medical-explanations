@@ -145,6 +145,7 @@ class Simplifier(BaseAgent):
 
     models: Optional[tuple] = None        # None -> simplifier.DEFAULT_MODELS fallback chain
     rag_mode: str = "exact"
+    source_kind: str = "record"           # "general" for health Q&A, not the reader's record
     retriever: Any = None                 # None -> the default ChromaDB index
     llm_fn: Optional[Callable] = None     # (system, user) -> JSON text; for tests/other models
     model_config = {"arbitrary_types_allowed": True}
@@ -153,7 +154,8 @@ class Simplifier(BaseAgent):
         atoms = _S.load_atoms(parse_atoms(ctx.session.state.get("atoms")))
         result = await asyncio.to_thread(
             _S.simplify, atoms, retriever=self.retriever, rag_mode=self.rag_mode,
-            model=self.models, temperature=0.0, llm_fn=self.llm_fn)
+            model=self.models, temperature=0.0, llm_fn=self.llm_fn,
+            source_kind=self.source_kind)
 
         glossary = result["glossary_used"]
         defined = {i for g in glossary for i in g["atom_ids"]}
@@ -395,7 +397,10 @@ class Readability(BaseAgent):
     models: Optional[tuple] = None          # None -> readability_agent.DEFAULT_MODELS
     generate_fn: Optional[Callable] = None  # prompt -> {"text", "error"}; for tests/other models
     target_grade: float = _R.TARGET_GRADE
-    max_passes: int = 2
+    # 3: on general health text, sentences that keep their subject ("a symptom of
+    # pneumothorax") are longer, and 2 passes left 4 of 10 dev outputs at grade 8.1-9.6.
+    # A pass only runs while the text is above the target, and each one is fact-checked.
+    max_passes: int = 3
     model_config = {"arbitrary_types_allowed": True}
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
@@ -420,13 +425,71 @@ class Readability(BaseAgent):
         )
 
 
+# ------------------------------------------------------------------ ablation stand-ins
+
+# What build_pipeline(drop=...) can remove, one agent (or loop) at a time. Each removed
+# step is replaced by the simplest deterministic stand-in that keeps every later step's
+# inputs in state, so the rest of the pipeline runs unchanged. No stand-in calls a model.
+ABLATIONS = {
+    "extractor": "source sentences become the atoms (no terms, so the glossary finds nothing)",
+    "simplifier": "the draft is the extracted facts, joined, unsimplified, no definitions",
+    "verifier": "no Verifier <-> Refiner loop: the Simplifier's draft goes straight on",
+    "readability": "no readability rewrite: the final text is the checked draft",
+    "finalcheck": "no final check, guards or fix loop: the final text ships unchecked",
+}
+
+
+def _split_sentences(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9(])", text or "") if s.strip()]
+
+
+class SentenceAtoms(BaseAgent):
+    """Ablation stand-in for the Extractor: each source sentence is one atom."""
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        atoms = [{"id": f"a{i}", "text": s, "type": "other", "term": "", "negated": False}
+                 for i, s in enumerate(_split_sentences(ctx.session.state.get("source", "")), 1)]
+        yield Event(author=self.name, invocation_id=ctx.invocation_id,
+                    actions=EventActions(state_delta={
+                        "atoms": json.dumps(atoms),
+                        "extractor_report": json.dumps({"n_atoms": len(atoms),
+                                                        "ablated": True})}))
+
+
+class DraftFromAtoms(BaseAgent):
+    """Ablation stand-in for the Simplifier: the draft is the atoms' text, unsimplified."""
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        atoms = parse_atoms(ctx.session.state.get("atoms"))
+        draft = " ".join(t if t.endswith((".", "!", "?")) else t + "."
+                         for t in (str(a.get("text") or "").strip() for a in atoms) if t)
+        yield Event(author=self.name, invocation_id=ctx.invocation_id,
+                    actions=EventActions(state_delta={
+                        "draft": draft,
+                        "definitions": "No glossary definitions were used.",
+                        "unexplained_terms": json.dumps([]),
+                        "simplifier_report": json.dumps({"ablated": True})}))
+
+
+class DraftIsFinal(BaseAgent):
+    """Ablation stand-in for Readability: the final text is the draft as it stands."""
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        yield Event(author=self.name, invocation_id=ctx.invocation_id,
+                    actions=EventActions(state_delta={
+                        "final": ctx.session.state.get("draft", ""),
+                        "readability_report": json.dumps({"ablated": True})}))
+
+
 # ------------------------------------------------------------------ assembly
 
 def build_pipeline(model=DEFAULT_MODEL, max_refine_rounds: int = 2, max_final_rounds: int = 2,
                    rag_mode: str = "exact", retriever: Any = None,
                    target_grade: float = _R.TARGET_GRADE,
                    simplifier_llm_fn: Optional[Callable] = None,
-                   readability_generate_fn: Optional[Callable] = None) -> SequentialAgent:
+                   readability_generate_fn: Optional[Callable] = None,
+                   drop: tuple = (), source_kind: str = "record",
+                   readability_passes: int = 3) -> SequentialAgent:
     """Build a fresh pipeline. Fresh every call, because an ADK agent can only have one
     parent, so the ablation needs a new instance per configuration.
 
@@ -437,7 +500,17 @@ def build_pipeline(model=DEFAULT_MODEL, max_refine_rounds: int = 2, max_final_ro
         required.
     rag_mode: "exact" (default), "exact+related" or "off" (the no-glossary ablation).
     retriever: None opens the default MedlinePlus ChromaDB index.
+    source_kind: "record" (a patient's own notes, written to "you", the default) or
+        "general" (general health information such as MedAESQA answers: never written as
+        if the reader has the condition). See simplifier.GENERAL_INFO_RULES.
+    drop: ablation. Any of ABLATIONS ("extractor", "simplifier", "verifier",
+        "readability", "finalcheck"); each is replaced by the stand-in described there.
+        The no-glossary ablation is rag_mode="off".
     """
+    drop = tuple(sorted({str(d).lower() for d in (drop or ())}))
+    unknown = [d for d in drop if d not in ABLATIONS]
+    if unknown:
+        raise ValueError(f"drop={unknown}: choose from {', '.join(ABLATIONS)}")
     if not isinstance(model, str) and (simplifier_llm_fn is None
                                        or readability_generate_fn is None):
         raise ValueError(
@@ -450,26 +523,32 @@ def build_pipeline(model=DEFAULT_MODEL, max_refine_rounds: int = 2, max_final_ro
         return LlmAgent(name=name, model=adk_model, instruction=instruction,
                         output_key=key, generate_content_config=_gen(name))
 
-    return SequentialAgent(
-        name="FaithfulMed",
-        sub_agents=[
-            LlmAgent(name="Extractor", model=adk_model, instruction=_X.adk_instruction,
-                     output_key="atoms", generate_content_config=_gen("Extractor"),
-                     after_agent_callback=_X.adk_after_extractor),
-            Simplifier(name="Simplifier", models=models, rag_mode=rag_mode,
-                       retriever=retriever, llm_fn=simplifier_llm_fn),
-            LoopAgent(
-                name="RefineLoop",
-                max_iterations=max_refine_rounds,
-                sub_agents=[
-                    llm("Verifier", _verifier_instruction("draft"), "verdict"),
-                    # A faithful draft ends the loop here: no Refiner call, no re-check.
-                    StopIfFaithful(name="StopIfDraftFaithful", verdict_key="verdict"),
-                    llm("Refiner", REFINER_INSTRUCTION, "draft"),
-                ],
-            ),
-            Readability(name="Readability", models=models, target_grade=target_grade,
-                        generate_fn=readability_generate_fn),
+    steps = [
+        SentenceAtoms(name="SentenceAtoms") if "extractor" in drop else
+        LlmAgent(name="Extractor", model=adk_model, instruction=_X.adk_instruction,
+                 output_key="atoms", generate_content_config=_gen("Extractor"),
+                 after_agent_callback=_X.adk_after_extractor),
+        DraftFromAtoms(name="DraftFromAtoms") if "simplifier" in drop else
+        Simplifier(name="Simplifier", models=models, rag_mode=rag_mode,
+                   source_kind=source_kind, retriever=retriever, llm_fn=simplifier_llm_fn),
+    ]
+    if "verifier" not in drop:
+        steps.append(LoopAgent(
+            name="RefineLoop",
+            max_iterations=max_refine_rounds,
+            sub_agents=[
+                llm("Verifier", _verifier_instruction("draft"), "verdict"),
+                # A faithful draft ends the loop here: no Refiner call, no re-check.
+                StopIfFaithful(name="StopIfDraftFaithful", verdict_key="verdict"),
+                llm("Refiner", REFINER_INSTRUCTION, "draft"),
+            ],
+        ))
+    steps.append(DraftIsFinal(name="DraftIsFinal") if "readability" in drop else
+                 Readability(name="Readability", models=models, target_grade=target_grade,
+                             generate_fn=readability_generate_fn,
+                             max_passes=readability_passes))
+    if "finalcheck" not in drop:
+        steps += [
             # Check the text the patient will actually read.
             llm("FinalCheck", _verifier_instruction("final"), "final_verdict"),
             FinalGuard(name="FinalGuard"),
@@ -488,8 +567,8 @@ def build_pipeline(model=DEFAULT_MODEL, max_refine_rounds: int = 2, max_final_ro
             ),
             # Still failing after the cap: ship it flagged, never loop further.
             NeedsReviewFlag(name="NeedsReviewFlag"),
-        ],
-    )
+        ]
+    return SequentialAgent(name="FaithfulMed", sub_agents=steps)
 
 
 # Default instance for `adk web`. The Simplifier opens the ChromaDB index on first use;
