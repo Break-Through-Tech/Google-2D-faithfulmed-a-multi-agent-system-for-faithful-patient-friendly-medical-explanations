@@ -22,7 +22,7 @@ seaborn
 
 # ── Demo (December: HF Spaces or Cloud Run) ────────────────────────────
 gradio
-# streamlit            # alternative demo framework
+streamlit             # the demo app: streamlit run src/demo/app.py
 
 # ── Optional alternatives ──────────────────────────────────────────────
 # langgraph            # alternative orchestration to ADK

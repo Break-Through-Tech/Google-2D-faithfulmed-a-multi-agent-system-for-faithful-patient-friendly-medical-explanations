@@ -1,0 +1,12 @@
+# Theme for the demo (src/demo/app.py): Inter, one calm blue accent, slate greys.
+[theme]
+base = "light"
+primaryColor = "#2563EB"
+backgroundColor = "#F8FAFC"
+secondaryBackgroundColor = "#F1F5F9"
+textColor = "#0F172A"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap, sans-serif"
+borderColor = "#E2E8F0"
+
+[browser]
+gatherUsageStats = false
