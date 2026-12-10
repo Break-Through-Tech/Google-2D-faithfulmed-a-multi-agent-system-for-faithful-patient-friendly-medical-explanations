@@ -28,3 +28,7 @@ chroma/
 
 # Evaluation outputs and cached model replies
 results/
+
+# Clinic demo: runs it records and messages typed into it (only the pinned replay is kept)
+src/demo/clinic/recordings/run-*.json
+src/demo/clinic/feedback.jsonl
