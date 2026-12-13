@@ -13,10 +13,11 @@
 
 | Name             | GitHub Handle | Contribution                                                             |
 |------------------|---------------|--------------------------------------------------------------------------|
-| Taylor Nguyen    | @taylornguyen | Data exploration, visualization, overall project coordination            |
-| Jordan Ramirez   | @jramirez     | Data collection, exploratory data analysis (EDA), dataset documentation  |
-| Amina Hassan     | @aminahassan  | Data preprocessing, feature engineering, data validation                 |
-| Priya Mehta      | @pmehta       | Model selection, hyperparameter tuning, model training and optimization  |
+| Gisele Dao       | @GiseleRosette| Simplifier agent, vector retrieval index, overall project coordination   |
+| Renita Justin    | @justren00    | Vector retrieval index embeddings, architecture diagram, RAG             |
+| Isha Borkar      | @ishaborkar   | Verifier agent, data exploration, data validation                        |
+| Edwin Huallpa    | @hl7joao      | Readability agent, model training and optimization, final UI             |
+| Isabella Rios    | @isaxrios     | Refiner agent, data exploration, github refinement                       |
 | Vera Zhou        | @aloevera1017 | Extractor agent, data exploration, presentation introduction             |
 
 ---
